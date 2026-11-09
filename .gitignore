@@ -1,0 +1,13 @@
+# Archivos generados por ROS 2 y Colcon
+build/
+install/
+log/
+
+# Archivos temporales
+*.pyc
+__pycache__/
+*.swp
+.DS_Store
+
+# Configuración local de VS Code
+.vscode/
