@@ -19,10 +19,13 @@ Actualmente, el proyecto permite:
 - Seleccionar objetivos de navegación directamente sobre el mapa.
 - Planificar trayectorias y evitar obstáculos mediante Nav2.
 
-La arquitectura está organizada en dos paquetes principales:
+La arquitectura está organizada en los siguientes paquetes:
 
-- `simple_move`: modelo del robot y control manual mediante teclado.
-- `simple_move_nav2`: configuración y lanzamiento del sistema de navegación autónoma.
+- `simple_move`: implementación inicial del robot diferencial sencillo y su control manual.
+- `husky_description`: descripción URDF/Xacro y meshes del Clearpath Husky.
+- `husky_control`: configuración del controlador diferencial del Husky.
+- `husky_gazebo`: integración del modelo Husky con Gazebo.
+- `simple_move_nav2`: lanzamiento de la simulación principal, EKF, SLAM Toolbox y Nav2.
 
 ---
 
@@ -57,6 +60,10 @@ robot_move/
 │
 ├── src/
 │   │
+│   ├── husky_description/
+│   ├── husky_control/
+│   ├── husky_gazebo/
+│   │
 │   ├── simple_move/
 │   │   ├── src/
 │   │   │   └── easy_move.cpp
@@ -70,10 +77,14 @@ robot_move/
 │   │
 │   └── simple_move_nav2/
 │       ├── config/
+│       │   ├── ekf.yaml
+│       │   ├── slam.yaml
 │       │   └── nav2_params.yaml
 │       │
 │       ├── launch/
-│       │   └── navigation.launch.py
+│       │   ├── husky_simulation.launch.py
+│       │   ├── navigation.launch.py
+│       │   └── robot_move_bringup.launch.py
 │       │
 │       ├── rviz/
 │       │   └── nav2.rviz
@@ -94,10 +105,14 @@ Las carpetas `build`, `install` y `log` son generadas automáticamente por Colco
 | Archivo | Función |
 |---|---|
 | `escenario_7x7.sdf` | Define el entorno de simulación. |
-| `robot.urdf` | Define la estructura física del robot y sus sensores. |
-| `easy_move.cpp` | Implementa el control manual mediante teclado. |
+| `robot.urdf` | Modelo diferencial sencillo conservado en `simple_move`. |
+| `easy_move.cpp` | Implementa el control manual del modelo sencillo. |
+| `husky.urdf.xacro` | Define el modelo Husky y el sensor LiDAR. |
+| `control.yaml` | Configura el controlador diferencial del Husky. |
+| `ekf.yaml` | Configura la fusión de odometría. |
+| `slam.yaml` | Configura SLAM Toolbox. |
 | `nav2_params.yaml` | Contiene los parámetros de navegación. |
-| `navigation.launch.py` | Inicia los componentes de Nav2. |
+| `robot_move_bringup.launch.py` | Inicia simulación, SLAM y Nav2 en secuencia. |
 | `nav2.rviz` | Configura la visualización del sistema en RViz2. |
 
 ---
@@ -168,7 +183,7 @@ El plugin utiliza los siguientes tópicos:
 
 También publica las transformaciones necesarias para relacionar el sistema de referencia de odometría con el robot.
 
-### 5.2. Sensor LiDAR de 180°
+### 5.2. Sensor LiDAR del modelo sencillo
 
 Se ha incorporado un sensor láser frontal mediante un enlace denominado `laser_link`, unido al chasis mediante una articulación fija.
 
@@ -196,6 +211,14 @@ Las lecturas se publican en el tópico:
 `/scan`
 
 Este tópico es utilizado posteriormente por SLAM Toolbox y Nav2 para construir el mapa y detectar obstáculos.
+
+### 5.3. Modelo Husky utilizado en la simulación principal
+
+La simulación principal utiliza el modelo Clearpath Husky del paquete `husky_description`. Sus dimensiones nominales de chasis son aproximadamente 0,987 × 0,571 m, y el radio de rueda configurado es 0,1651 m.
+
+El controlador diferencial se implementa con `gazebo_ros2_control` y `diff_drive_controller/DiffDriveController`, configurado en `src/husky_control/config/control.yaml`. La separación entre ruedas es 0,5708 m y el radio es 0,1651 m.
+
+El EKF (`robot_localization`) consume `/husky_velocity_controller/odom`, publica `/odometry/filtered` y genera TF `odom → base_link`. El LiDAR de 180° se encuentra en `laser_link` y publica `/scan`.
 
 ---
 
@@ -260,17 +283,19 @@ Una vez introducido el robot, el plugin diferencial recibe las órdenes de movim
 
 Para integrar correctamente el robot, el sensor, la odometría, el mapa y Nav2 se utiliza el sistema de transformaciones TF2.
 
-El árbol de transformaciones empleado es:
+El árbol de transformaciones empleado por el Husky es:
 
 ```text
 map
- └── odom
-      └── base_footprint
-           ├── base_link
-           │    ├── caster_wheel
+ └── odom                 (SLAM Toolbox)
+      └── base_link       (EKF)
+           ├── base_footprint
+           ├── top_plate_link
            │    └── laser_link
-           ├── left_wheel
-           └── right_wheel
+           ├── front_left_wheel
+           ├── front_right_wheel
+           ├── rear_left_wheel
+           └── rear_right_wheel
 ```
 
 Los principales sistemas de referencia son:
@@ -285,9 +310,9 @@ Los principales sistemas de referencia son:
 
 El nodo `robot_state_publisher` utiliza la descripción URDF para publicar las transformaciones fijas entre los enlaces del robot.
 
-Por otra parte, el plugin diferencial proporciona la transformación dinámica entre `odom` y `base_footprint`.
+El EKF (`robot_localization`) publica la transformación dinámica `odom → base_link`.
 
-SLAM Toolbox se encarga de proporcionar la relación entre `map` y `odom`.
+SLAM Toolbox proporciona la relación `map → odom`. El LiDAR se encuentra en `laser_link`, unido de forma fija a la estructura del Husky.
 
 ---
 
@@ -304,8 +329,10 @@ En este proyecto se utiliza el modo de funcionamiento `online_async`.
 SLAM Toolbox utiliza principalmente:
 
 - `/scan`: información del sensor LiDAR.
-- `/odom`: estimación del movimiento del robot.
-- TF: transformaciones entre los sistemas de referencia.
+- TF `odom → base_link`: movimiento estimado por el EKF a partir de `/husky_velocity_controller/odom`.
+- TF `base_link → laser_link`: posición fija del sensor.
+
+SLAM Toolbox utiliza estas transformaciones para asociar cada escaneo a la posición del robot; no necesita suscribirse directamente al tópico `/odom`.
 
 A partir de esta información, el algoritmo estima la posición del robot y actualiza progresivamente el mapa de ocupación.
 
@@ -327,15 +354,9 @@ La resolución del mapa utilizada durante las pruebas es de 0,05 metros por celd
 
 ### 8.2. Ejecución de SLAM Toolbox
 
-Para iniciar la construcción del mapa:
+SLAM Toolbox se inicia automáticamente desde `navigation.launch.py`, usando `config/slam.yaml` y el reloj de simulación. No se debe ejecutar además `ros2 launch slam_toolbox online_async_launch.py` en otra terminal: eso crea una segunda instancia de SLAM y puede provocar conflictos en `/map` y `map → odom`.
 
-```bash
-ros2 launch slam_toolbox online_async_launch.py use_sim_time:=true
-```
-
-El parámetro `use_sim_time:=true` permite que SLAM Toolbox utilice el reloj de simulación de Gazebo en lugar del reloj del sistema operativo.
-
-Una vez iniciado, el mapa se actualiza conforme el robot se desplaza y el sensor LiDAR detecta el entorno.
+El mapa se actualiza conforme el robot se desplaza y el sensor LiDAR detecta el entorno.
 
 ---
 
@@ -409,7 +430,7 @@ Ambos utilizan las lecturas del tópico `/scan` mediante una capa de obstáculos
 
 También incorporan una capa de inflación, que amplía las zonas ocupadas alrededor de los obstáculos para mantener una separación respecto a ellos.
 
-La configuración utiliza un radio de robot de 0,23 metros.
+La configuración utiliza una huella rectangular aproximada de 1,00 × 0,58 metros, basada en las dimensiones del Husky.
 
 ### 9.3. Archivo de lanzamiento
 
@@ -423,7 +444,7 @@ se encarga de iniciar la navegación mediante el archivo oficial:
 
 Para ello, obtiene la ruta de `nav2_params.yaml` y la proporciona a Nav2 junto con los parámetros de simulación y activación automática de los nodos.
 
-Es importante señalar que este lanzamiento inicia Nav2, pero no inicia Gazebo, SLAM Toolbox ni el nodo `robot_state_publisher`. Estos componentes se ejecutan por separado.
+Este lanzamiento inicia una única instancia de SLAM Toolbox, Nav2 y el relay de velocidades. Gazebo, el robot y el EKF deben estar iniciados previamente mediante `husky_simulation.launch.py`.
 
 ### 9.4. Navegación desde RViz2
 
@@ -455,46 +476,43 @@ Los principales tópicos utilizados en el proyecto son:
 
 | Tópico | Tipo de mensaje | Función |
 |---|---|---|
-| `/cmd_vel` | `geometry_msgs/msg/Twist` | Órdenes de velocidad del robot. |
-| `/odom` | `nav_msgs/msg/Odometry` | Odometría del robot. |
+| `/cmd_vel` | `geometry_msgs/msg/Twist` | Salida de velocidad de Nav2. |
+| `/husky_velocity_controller/cmd_vel_unstamped` | `geometry_msgs/msg/Twist` | Entrada de velocidad del controlador Husky. |
+| `/husky_velocity_controller/odom` | `nav_msgs/msg/Odometry` | Odometría publicada por el controlador. |
+| `/odometry/filtered` | `nav_msgs/msg/Odometry` | Odometría fusionada por el EKF. |
 | `/scan` | `sensor_msgs/msg/LaserScan` | Lecturas del sensor LiDAR. |
 | `/map` | `nav_msgs/msg/OccupancyGrid` | Mapa de ocupación generado por SLAM. |
-| `/goal_pose` | `geometry_msgs/msg/PoseStamped` | Objetivo de navegación enviado desde RViz2. |
-| `/plan` | `nav_msgs/msg/Path` | Trayectoria global calculada. |
-| `/local_plan` | `nav_msgs/msg/Path` | Trayectoria local del controlador. |
 
 ### 10.1. Esquema general de comunicación
 
 ```text
-                    GAZEBO
+                    GAZEBO / HUSKY
                        |
-          +------------+------------+
-          |                         |
-          v                         v
-       /odom                      /scan
-          |                         |
-          |                         |
-          +------------+------------+
-                       |
-                       v
-                 SLAM TOOLBOX
-                       |
-                       v
-                     /map
-                       |
-                       v
-                    NAV2
-                       |
-             +---------+---------+
-             |                   |
-             v                   v
-        PLANIFICADOR          CONTROLADOR
-             |                   |
-             v                   v
-          /plan               /cmd_vel
-                                 |
-                                 v
-                         ROBOT EN GAZEBO
+          +------------+-------------+
+          |                          |
+          v                          v
+ husky_velocity_controller/odom     /scan
+          |                          |
+          v                          |
+         EKF                         |
+          |                          |
+          v                          v
+  /odometry/filtered             SLAM TOOLBOX
+          |                          |
+          +---- TF odom→base_link    +---- TF map→odom
+                         |
+                         v
+                        NAV2
+                         |
+                      /cmd_vel
+                         |
+                    topic_tools relay
+                         |
+                         v
+ /husky_velocity_controller/cmd_vel_unstamped
+                         |
+                         v
+                    HUSKY EN GAZEBO
 ```
 
 El control manual y la navegación autónoma utilizan el mismo tópico `/cmd_vel`. Por tanto, no deben ejecutarse simultáneamente, ya que ambos intentarían controlar el movimiento del robot.
@@ -510,9 +528,13 @@ Las principales dependencias utilizadas son:
 ```bash
 sudo apt update
 
-sudo apt install ros-humble-gazebo-ros-pkgs
+sudo apt install ros-humble-gazebo-ros-pkgs ros-humble-gazebo-ros2-control
 
-sudo apt install ros-humble-robot-state-publisher
+sudo apt install ros-humble-ros2-control ros-humble-ros2-controllers
+
+sudo apt install ros-humble-robot-state-publisher ros-humble-xacro
+
+sudo apt install ros-humble-robot-localization ros-humble-topic-tools
 
 sudo apt install ros-humble-slam-toolbox
 
@@ -557,72 +579,39 @@ Para las siguientes terminales, será necesario cargar también los entornos de 
 
 ---
 
-## 12. Ejecución de la simulación completa
+## 12. Ejecución de la simulación completa con Husky
 
-Para ejecutar el sistema de navegación autónoma se necesitan varias terminales. Los componentes deben iniciarse en el orden indicado.
+Antes de empezar, detén cualquier ejecución anterior de Gazebo, SLAM Toolbox y Nav2. No mantengas otra instancia de SLAM abierta en una terminal distinta.
 
-### Terminal 1: iniciar Gazebo
+### Antes del primer arranque después de sustituir archivos
+
+Los archivos de `launch/` se instalan en `install/` durante la compilación. Después de descomprimir una actualización, recompila el paquete y comprueba que el launch está instalado:
 
 ```bash
+cd ~/robot_move
 source /opt/ros/humble/setup.bash
+colcon build --symlink-install --packages-select simple_move_nav2 --cmake-clean-cache
+source ~/robot_move/install/setup.bash
 
-ros2 launch gazebo_ros gazebo.launch.py world:=$HOME/robot_move/worlds/escenario_7x7.sdf
+ls "$(ros2 pkg prefix simple_move_nav2)/share/simple_move_nav2/launch/"
 ```
 
-Este comando inicia Gazebo Classic y carga el escenario definido en el archivo SDF.
+La lista debe incluir `robot_move_bringup.launch.py`, `navigation.launch.py` y `husky_simulation.launch.py`.
 
-### Terminal 2: iniciar robot_state_publisher
+### Terminal 1: iniciar todo el sistema
 
 ```bash
 source /opt/ros/humble/setup.bash
 source ~/robot_move/install/setup.bash
 
-ros2 run robot_state_publisher robot_state_publisher --ros-args \
-  -p use_sim_time:=true \
-  -p robot_description:="$(cat ~/robot_move/src/simple_move/urdf/robot.urdf)"
+ros2 launch simple_move_nav2 robot_move_bringup.launch.py
 ```
 
-Este nodo recibe la descripción URDF del robot y publica las transformaciones entre sus diferentes enlaces.
+Este lanzamiento realiza la secuencia completa: abre `escenario_7x7.sdf`, inserta el Husky, activa los controladores y el EKF, y después inicia una única instancia de SLAM Toolbox y Nav2. El relay conecta `/cmd_vel` con `/husky_velocity_controller/cmd_vel_unstamped`.
 
-Debe permanecer ejecutándose.
+La interfaz gráfica de Gazebo está desactivada por defecto para conservar el tiempo real de simulación. Para activarla, utiliza `gui:=true`.
 
-### Terminal 3: introducir el robot en Gazebo
-
-```bash
-source /opt/ros/humble/setup.bash
-source ~/robot_move/install/setup.bash
-
-ros2 run gazebo_ros spawn_entity.py \
-  -entity simple_robot \
-  -file ~/robot_move/src/simple_move/urdf/robot.urdf \
-  -x 0 -y 0 -z 0
-```
-
-Este comando introduce el modelo del robot en el escenario.
-
-### Terminal 4: iniciar SLAM Toolbox
-
-```bash
-source /opt/ros/humble/setup.bash
-source ~/robot_move/install/setup.bash
-
-ros2 launch slam_toolbox online_async_launch.py use_sim_time:=true
-```
-
-Este nodo comienza a procesar las lecturas del LiDAR y la odometría para construir el mapa en tiempo real.
-
-### Terminal 5: iniciar Nav2
-
-```bash
-source /opt/ros/humble/setup.bash
-source ~/robot_move/install/setup.bash
-
-ros2 launch simple_move_nav2 navigation.launch.py
-```
-
-Este comando inicia los componentes de navegación autónoma y activa sus nodos mediante el gestor del ciclo de vida.
-
-### Terminal 6: iniciar RViz2
+### Terminal 2: iniciar RViz2
 
 ```bash
 source /opt/ros/humble/setup.bash
@@ -631,13 +620,9 @@ source ~/robot_move/install/setup.bash
 rviz2 -d ~/robot_move/src/simple_move_nav2/rviz/nav2.rviz
 ```
 
-En RViz2 se puede visualizar el mapa, el robot y el LiDAR. Una vez que el sistema esté activo, se puede seleccionar un objetivo utilizando la herramienta `2D Goal Pose`.
+En RViz2 se puede visualizar el mapa, el robot y el LiDAR. Para enviar un objetivo al Husky, utiliza la herramienta `2D Goal Pose`.
 
-**Importante:** Gazebo, `robot_state_publisher`, SLAM Toolbox y Nav2 deben permanecer activos durante la navegación.
-
-Si el workspace se encuentra en una carpeta diferente, hay que adaptar las rutas utilizadas en los comandos.
-
----
+**Importante:** no ejecutes `ros2 launch slam_toolbox online_async_launch.py` por separado mientras `robot_move_bringup.launch.py` esté activo. El lanzamiento integrado ya inicia SLAM Toolbox.
 
 ## 13. Control manual del robot
 
@@ -706,21 +691,21 @@ Consultar el tipo de mensaje:
 
 ```bash
 ros2 topic type /cmd_vel
-ros2 topic type /odom
+ros2 topic type /odometry/filtered
 ros2 topic type /scan
 ros2 topic type /map
 ```
 
-Visualizar la odometría:
+Visualizar la odometría filtrada por el EKF:
 
 ```bash
-ros2 topic echo /odom
+ros2 topic echo /odometry/filtered --once
 ```
 
-Consultar la frecuencia de publicación de la odometría:
+Consultar la frecuencia de publicación:
 
 ```bash
-ros2 topic hz /odom
+ros2 topic hz /odometry/filtered
 ```
 
 Comprobar las lecturas del LiDAR:
@@ -751,22 +736,16 @@ ros2 run tf2_tools view_frames
 
 ## 16. Pruebas realizadas
 
-Se han realizado las siguientes comprobaciones del sistema:
+Comprobaciones confirmadas durante el diagnóstico del Husky:
 
-1. Carga correcta del escenario de 7 × 7 metros en Gazebo Classic.
-2. Inserción del robot diferencial en el entorno.
-3. Control manual del robot mediante teclado.
-4. Publicación y recepción de órdenes de velocidad en `/cmd_vel`.
-5. Publicación de odometría en `/odom`.
-6. Funcionamiento del sensor LiDAR y publicación de lecturas en `/scan`.
-7. Construcción progresiva del mapa mediante SLAM Toolbox.
-8. Visualización del mapa y del robot en RViz2.
-9. Activación de los servidores de navegación de Nav2.
-10. Envío de objetivos mediante `2D Goal Pose`.
-11. Planificación de trayectorias y desplazamiento autónomo.
-12. Evitación de obstáculos durante la navegación.
+1. El escenario de Gazebo y el modelo Husky se cargan.
+2. El robot se desplaza y gira mediante el controlador diferencial.
+3. `/scan` publica el LiDAR de 181 muestras a aproximadamente 10 Hz.
+4. El EKF publica `/odometry/filtered` y TF `odom → base_link`.
+5. El árbol TF incluye la transformación fija hasta `laser_link`.
+6. Nav2 llega a iniciar sus servidores y publica órdenes en `/cmd_vel`.
 
-Las pruebas de navegación han permitido comprobar que el robot puede alcanzar objetivos seleccionados sobre el mapa y evitar obstáculos detectados por el sensor frontal.
+**Pendiente de validar tras aplicar esta corrección:** que SLAM procese continuamente los escaneos, actualice el mapa y mantenga TF `map → odom`; y que Nav2 complete objetivos evitando obstáculos. No se considera confirmada la navegación autónoma hasta superar esas pruebas.
 
 ---
 
